@@ -8,6 +8,10 @@ import {
   BadRequestException,
   NotFoundException,
 } from '../../../exceptions/index.js';
+import {
+  ProxyPoolEmptyException,
+  ProxyPoolExhaustedException,
+} from '../exceptions/index.js';
 import { AegisCache } from '../../../cache/redis.js';
 import { ProxyItem } from './lease-proxy.service.js';
 
@@ -71,41 +75,46 @@ export class RefreshProxyLeaseService {
     }
     await em.flush();
 
+    const now = new Date();
+
     // Load active accounts
     const accounts = await em.find(
       ProxyAccount,
       {
         apiKey: dto.apiKeyId,
-        expiresAt: { $gt: new Date() },
+        expiresAt: { $gt: now },
       },
       {
         populate: ['endpoints'],
       },
     );
 
-    if (accounts.length === 0) {
-      throw new NotFoundException('No active proxy accounts found for API key');
+    const allEndpoints: { endpoint: ProxyEndpoint; account: ProxyAccount }[] =
+      [];
+    for (const account of accounts) {
+      for (const endpoint of account.endpoints) {
+        allEndpoints.push({ endpoint, account });
+      }
+    }
+
+    if (allEndpoints.length === 0) {
+      throw new ProxyPoolEmptyException('No active proxies found for API key');
     }
 
     // Filter out active banned endpoints for this target
     const bans = await em.find(ProxyBan, {
       hostTarget,
-      $or: [{ bannedUntil: null }, { bannedUntil: { $gt: new Date() } }],
+      $or: [{ bannedUntil: null }, { bannedUntil: { $gt: now } }],
     });
     const bannedEndpointIds = new Set(bans.map((b) => b.endpoint.id));
 
-    const available: { endpoint: ProxyEndpoint; account: ProxyAccount }[] = [];
-    for (const account of accounts) {
-      for (const endpoint of account.endpoints) {
-        if (!bannedEndpointIds.has(endpoint.id)) {
-          available.push({ endpoint, account });
-        }
-      }
-    }
+    const available = allEndpoints.filter(
+      ({ endpoint }) => !bannedEndpointIds.has(endpoint.id),
+    );
 
     if (available.length === 0) {
-      throw new NotFoundException(
-        'No available non-banned proxy found for target URL',
+      throw new ProxyPoolExhaustedException(
+        `No available non-banned proxy found for host ${hostTarget}`,
       );
     }
 

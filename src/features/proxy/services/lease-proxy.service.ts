@@ -4,10 +4,11 @@ import {
   ProxyBan,
   ProxyEndpoint,
 } from '../../../database/entities/index.js';
+import { BadRequestException } from '../../../exceptions/index.js';
 import {
-  BadRequestException,
-  NotFoundException,
-} from '../../../exceptions/index.js';
+  ProxyPoolEmptyException,
+  ProxyPoolExhaustedException,
+} from '../exceptions/index.js';
 import { AegisCache } from '../../../cache/redis.js';
 
 export interface LeaseProxyDto {
@@ -49,9 +50,11 @@ export class LeaseProxyService {
       const cachedEndpointId = await AegisCache.get(cacheKey);
 
       if (cachedEndpointId) {
+        const now = new Date();
         const isBanned = await em.findOne(ProxyBan, {
           hostTarget,
           endpoint: cachedEndpointId,
+          $or: [{ bannedUntil: null }, { bannedUntil: { $gt: now } }],
         });
 
         if (!isBanned) {
@@ -61,7 +64,7 @@ export class LeaseProxyService {
               id: cachedEndpointId,
               proxy: {
                 apiKey: dto.apiKeyId,
-                expiresAt: { $gt: new Date() },
+                expiresAt: { $gt: now },
               },
             },
             { populate: ['proxy'] },
@@ -75,38 +78,54 @@ export class LeaseProxyService {
       }
     }
 
+    return await this.leaseNewProxy(dto.apiKeyId, hostTarget, cacheKey);
+  }
+
+  private async leaseNewProxy(
+    apiKeyId: string,
+    hostTarget?: string,
+    cacheKey?: string,
+  ): Promise<ProxyItem> {
+    const now = new Date();
     const accounts = await em.find(
       ProxyAccount,
       {
-        apiKey: dto.apiKeyId,
-        expiresAt: { $gt: new Date() },
+        apiKey: apiKeyId,
+        expiresAt: { $gt: now },
       },
       {
         populate: ['endpoints'],
       },
     );
 
-    if (accounts.length === 0) {
-      throw new NotFoundException('No active proxy accounts found for API key');
-    }
-
-    let bannedEndpointIds = new Set<string>();
-    if (hostTarget) {
-      const bans = await em.find(ProxyBan, { hostTarget });
-      bannedEndpointIds = new Set(bans.map((b) => b.endpoint.id));
-    }
-
-    const available: { endpoint: ProxyEndpoint; account: ProxyAccount }[] = [];
+    const allEndpoints: { endpoint: ProxyEndpoint; account: ProxyAccount }[] =
+      [];
     for (const account of accounts) {
       for (const endpoint of account.endpoints) {
-        if (!bannedEndpointIds.has(endpoint.id)) {
-          available.push({ endpoint, account });
-        }
+        allEndpoints.push({ endpoint, account });
       }
     }
 
+    if (allEndpoints.length === 0) {
+      throw new ProxyPoolEmptyException('No active proxies found for API key');
+    }
+
+    let available = allEndpoints;
+    if (hostTarget) {
+      const bans = await em.find(ProxyBan, {
+        hostTarget,
+        $or: [{ bannedUntil: null }, { bannedUntil: { $gt: now } }],
+      });
+      const bannedEndpointIds = new Set(bans.map((b) => b.endpoint.id));
+      available = allEndpoints.filter(
+        ({ endpoint }) => !bannedEndpointIds.has(endpoint.id),
+      );
+    }
+
     if (available.length === 0) {
-      throw new NotFoundException('No available proxy found for target URL');
+      throw new ProxyPoolExhaustedException(
+        `No available proxy found for host ${hostTarget}`,
+      );
     }
 
     const selected = available[Math.floor(Math.random() * available.length)];
