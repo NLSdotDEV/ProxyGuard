@@ -5,7 +5,7 @@ import { ProxySchema } from './proxy.schema.js';
 
 const rateLimitConfig = {
   rateLimit: {
-    max: 10,
+    max: 150,
     timeWindow: '1 minute',
   },
 };
